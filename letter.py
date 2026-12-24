@@ -9,10 +9,12 @@ Run:
 
 Options:
     python3 letter.py --once
+    python3 letter.py --hd       # HD half-block + bloom mode (default)
+    python3 letter.py --classic  # classic character-matrix mode
     python3 letter.py --line1 "My dear nikkaa," --line2 "some words fade,"
     python3 letter.py --fps 24 --speed 1.0
     python3 letter.py --at 6.8   # hold on a specific second (0..17)
-    python3 letter.py --ascii    # pure ASCII glyphs (no Unicode bullets/bars)
+    python3 letter.py --ascii    # pure ASCII glyphs (implies --classic)
 """
 
 from __future__ import annotations
@@ -886,18 +888,576 @@ def render_frame(
     return HOME + "\r\n".join(out)
 
 
+# ---------------------------------------------------------------------------
+# HD half-block (▀) renderer with 2x vertical resolution & optical bloom glow
+# ---------------------------------------------------------------------------
+
+def render_frame_hd(
+    t: float,
+    term_w: int,
+    term_h: int,
+    lines: Tuple[str, str, str, str],
+    credit: str,
+    code_lines: List[Tuple[int, str, float, float]],
+    pre: Precomputed,
+    fps: int,
+    show_code: bool,
+    paused: bool,
+) -> str:
+    use_code = show_code and term_h >= 28
+    code_rows = 4 if use_code else 0
+    header_rows = 1 if use_code else 0
+    art_h = max(14, term_h - code_rows - header_rows - 1)
+    art_w = max(36, term_w - 1)
+
+    pw = art_w
+    ph = art_h * 2
+    n_pix = pw * ph
+
+    pr = [2.0] * n_pix
+    pg = [2.0] * n_pix
+    pb = [4.0] * n_pix
+    seeds = pre.get_seeds(pw, ph)
+
+    # 1. Background starfield
+    for sx, sy, base_a, spd, phs, warm in pre.stars:
+        gx = int(sx * pw)
+        gy = int(sy * ph)
+        if 0 <= gx < pw and 0 <= gy < ph:
+            tw = 0.55 + 0.45 * math.sin(t * spd + phs)
+            a = base_a * tw * 1.45
+            idx = gy * pw + gx
+            if warm:
+                pr[idx] += 255.0 * a
+                pg[idx] += 210.0 * a
+                pb[idx] += 196.0 * a
+            else:
+                pr[idx] += 215.0 * a
+                pg[idx] += 224.0 * a
+                pb[idx] += 242.0 * a
+
+    def blend(x: int, y: int, r: float, g: float, b: float, a: float) -> None:
+        idx = y * pw + x
+        ia = 1.0 - a
+        pr[idx] = pr[idx] * ia + r * a
+        pg[idx] = pg[idx] * ia + g * a
+        pb[idx] = pb[idx] * ia + b * a
+
+    cx = pw * 0.5
+    unit = min(pw * 0.90, ph * 0.90)
+    lit_count = 0
+    text_overlays = {}
+
+    # 2. Envelope, wax heart seal, and rising paper
+    env_alpha = 1.0 if t < 8.0 else 1.0 - smoothstep(8.0, 9.05, t)
+    if env_alpha > 0.02:
+        open_p = ease_in_out_cubic((t - 2.65) / 1.45)
+        rise_p = ease_in_out_cubic((t - 3.65) / 2.20)
+
+        cy = ph * lerp(0.49, 0.59, rise_p)
+        longest_line = max((len(s) for s in lines), default=14)
+        min_hw = min(pw * 0.43, ((longest_line + 6) / 1.66) * 0.5)
+        hw = max(min_hw, min(pw * 0.36, unit * 0.34))
+        hh = min(hw * 0.62, ph * 0.25)
+        left = cx - hw
+        right = cx + hw
+        top = cy - hh
+        bottom = cy + hh
+        tip_y = cy + hh * 0.24
+
+        flap_angle = open_p * math.pi
+        cos_a = math.cos(flap_angle)
+        flap_open = open_p > 0.5
+        flap_tip_y = top + ((tip_y - top) + (hh * 0.34 if flap_open else 0.0)) * cos_a
+
+        paper_w = hw * 1.66
+        paper_h = hh * 2.30
+        paper_left = cx - paper_w * 0.5
+        paper_right = cx + paper_w * 0.5
+        paper_top = lerp(top + hh * 0.22, top - hh * 1.24, rise_p)
+        paper_bottom = paper_top + paper_h
+
+        seal_vis = clamp(1.0 - smoothstep(2.45, 3.05, t))
+        seal_pulse = 0.90 + 0.10 * math.sin(t * 3.4)
+        seal_r = max(3.6, hw * 0.15)
+        text_alpha = smoothstep(0.32, 0.88, rise_p) * env_alpha if rise_p > 0.25 else 0.0
+
+        min_x = max(0, int(left - 2))
+        max_x = min(pw - 1, int(right + 2))
+        min_y = max(0, int(min(top, flap_tip_y, paper_top) - 2))
+        max_y = min(ph - 1, int(bottom + 2))
+
+        for y in range(min_y, max_y + 1):
+            row_stripe = 0.90 + 0.10 * math.sin(y * 1.45)
+            py = y + 0.5
+            for x in range(min_x, max_x + 1):
+                px = x + 0.5
+                seed = seeds[y * pw + x]
+                grain = 0.92 + 0.16 * seed
+
+                drawn = False
+                col: RGB = (0, 0, 0)
+
+                if seal_vis > 0.05:
+                    dx = px - cx
+                    dy = py - tip_y
+                    d = math.hypot(dx, dy)
+                    if d <= seal_r:
+                        nx = dx / seal_r
+                        ny = dy / seal_r
+                        hv = heart_field(nx * 1.15, ny * 1.15)
+                        rim = smoothstep(0.70, 1.0, d / seal_r)
+                        emboss = 0.30 + 0.45 * (1.0 - clamp(abs(hv) * 2.0)) if hv < 0.0 else 0.0
+                        shade = 0.48 + 0.22 * (1.0 - d / seal_r) + 0.14 * (-nx * 0.5 - ny * 0.6)
+                        lum = clamp(shade + rim * 0.28 + emboss * 0.36) * seal_pulse
+                        col = seal_color(lum, heart_boost=hv < 0.04)
+                        drawn = not (seal_vis < 0.99 and seed > seal_vis)
+
+                if not drawn and left <= px <= right and top <= py <= bottom:
+                    d_left = abs(px - left)
+                    d_right = abs(px - right)
+                    d_bottom = abs(py - bottom)
+                    d_top = abs(py - top)
+                    d_bl = dist_to_seg(px, py, left, bottom, cx, cy - 0.2)
+                    d_br = dist_to_seg(px, py, right, bottom, cx, cy - 0.2)
+                    d_tl = dist_to_seg(px, py, left, top, cx, flap_tip_y)
+                    d_tr = dist_to_seg(px, py, right, top, cx, flap_tip_y)
+
+                    in_top_flap = (not flap_open) and in_triangle(px, py, left, top, right, top, cx, flap_tip_y)
+                    in_bot_tri = in_triangle(px, py, left, bottom, right, bottom, cx, cy - 0.2)
+                    in_side_tri = (
+                        in_triangle(px, py, left, top, left, bottom, cx, cy - 0.2)
+                        or in_triangle(px, py, right, top, right, bottom, cx, cy - 0.2)
+                    )
+                    on_paper = (
+                        rise_p > 0.02
+                        and paper_left <= px <= paper_right
+                        and paper_top <= py <= paper_bottom
+                    )
+                    occluded = in_bot_tri or in_side_tri
+
+                    if in_top_flap:
+                        u = (px - cx) / max(1.0, hw)
+                        v = (py - top) / max(1.0, tip_y - top)
+                        bevel = min(d_tl, d_tr, d_top)
+                        edge_glow = (1.0 - bevel / 1.6) * 0.68 if bevel < 1.6 else 0.0
+                        lum = (0.34 + 0.22 * (1.0 - clamp(v)) + 0.14 * (1.0 - abs(u)) + edge_glow) * row_stripe * grain
+                        col = gold_color(lum)
+                        drawn = True
+                    elif on_paper and not occluded and py < max(top + 1.0, cy - 0.2):
+                        d_pb = min(abs(px - paper_left), abs(px - paper_right), abs(py - paper_top))
+                        b_glow = (1.0 - d_pb / 1.5) * 0.56 if d_pb < 1.5 else 0.0
+                        lum = (0.42 + 0.10 * row_stripe + b_glow) * (0.88 + 0.12 * math.sin(py * 0.72)) * grain
+                        col = paper_color(lum)
+                        drawn = True
+                    elif occluded or (not flap_open and py >= top):
+                        border = min(d_left, d_right, d_bottom)
+                        b_glow = (1.0 - border / 1.6) * 0.68 if border < 1.6 else 0.0
+                        f_min = min(d_bl, d_br)
+                        f_glow = (1.0 - f_min / 1.5) * 0.58 if f_min < 1.5 else 0.0
+                        inner = 0.36 if in_bot_tri else 0.27
+                        vig = 1.0 - math.hypot((px - cx) / max(1.0, hw), (py - cy) / max(1.0, hh)) * 0.22
+                        lum = (inner * vig + b_glow + f_glow) * row_stripe * grain
+                        if not in_bot_tri and not in_side_tri and d_top < 1.3:
+                            lum = 0.66
+                        col = gold_color(lum)
+                        drawn = True
+                    elif flap_open:
+                        lum = (0.19 + 0.05 * row_stripe) * grain
+                        col = (int(lum * 168), int(lum * 72), int(lum * 68))
+                        drawn = True
+
+                if not drawn and rise_p > 0.02 and paper_left <= px <= paper_right and paper_top <= py <= top:
+                    d_pb = min(abs(px - paper_left), abs(px - paper_right), abs(py - paper_top))
+                    b_glow = (1.0 - d_pb / 1.5) * 0.62 if d_pb < 1.5 else 0.0
+                    p_shade = 0.40 + 0.12 * (1.0 - (py - paper_top) / max(1.0, paper_h))
+                    lined = 0.87 + 0.13 * math.sin(py * 0.72)
+                    lum = p_shade * lined * grain + b_glow
+                    if text_alpha > 0.05:
+                        rel_y = (py - paper_top) / max(1.0, paper_h)
+                        if 0.12 < rel_y < 0.74:
+                            lum *= lerp(1.0, 0.52, text_alpha)
+                    col = paper_color(lum)
+                    drawn = True
+
+                if not drawn and flap_open and in_triangle(px, py, left, top, right, top, cx, flap_tip_y):
+                    d_edge = min(
+                        dist_to_seg(px, py, left, top, cx, flap_tip_y),
+                        dist_to_seg(px, py, right, top, cx, flap_tip_y),
+                    )
+                    if d_edge < 1.6:
+                        col = gold_color(0.48 + (1.0 - d_edge / 1.6) * 0.58)
+                    else:
+                        lum = (0.30 + 0.08 * row_stripe) * grain
+                        col = (int(lum * 172), int(lum * 74), int(lum * 70))
+                    drawn = True
+
+                if not drawn:
+                    continue
+
+                blend(x, y, col[0], col[1], col[2], env_alpha)
+                lit_count += 1
+
+        if text_alpha > 0.08:
+            p_top_cell = int(round(paper_top * 0.5))
+            p_left_i = int(round(paper_left))
+            p_w_i = max(1, int(round(paper_w)))
+            p_h_cell = max(1, int(round(paper_h * 0.5)))
+
+            msg_specs = (
+                (lines[0], 0.21, "left", 4.15),
+                (lines[1], 0.41, "center", 4.55),
+                (lines[2], 0.55, "center", 4.90),
+                (lines[3], 0.69, "center", 5.25),
+            )
+            for msg_text, frac_y, align, delay in msg_specs:
+                if not msg_text:
+                    continue
+                fade = smoothstep(delay, delay + 0.65, t) * text_alpha
+                if fade <= 0.06:
+                    continue
+                ty = p_top_cell + max(1, int(round(p_h_cell * frac_y)))
+                tx = p_left_i + max(2, int(p_w_i * 0.08)) if align == "left" else p_left_i + max(0, (p_w_i - len(msg_text)) // 2)
+                text_col = scale_rgb((255, 248, 232), fade)
+                for i, ch in enumerate(msg_text):
+                    cx_i = tx + i
+                    if 0 <= cx_i < art_w and 0 <= ty < art_h:
+                        text_overlays[(cx_i, ty)] = (ch, text_col, 0.45)
+
+    # 3. Dissolve transition particles
+    if 8.15 <= t <= 10.60:
+        p = clamp((t - 8.15) / 2.25)
+        span_x = pw * 0.86
+        span_y = ph * 0.86
+        for sx, sy, tx, ty, _ch, life_start, is_crimson in pre.dissolve:
+            local = clamp((p - life_start * 0.45) / 0.72)
+            if local <= 0.0 or local >= 1.0:
+                continue
+            eased = ease_in_out_cubic(local)
+            px_i = int(round(cx + lerp(sx, tx, eased) * span_x + math.sin(t * 2.5 + life_start * 20.0) * 1.2))
+            py_i = int(round(ph * 0.44 + lerp(sy, ty, eased) * span_y))
+            if not (0 <= px_i < pw and 0 <= py_i < ph):
+                continue
+            a = math.sin(local * math.pi)
+            if a < 0.08:
+                continue
+            c = (252, 92, 106) if is_crimson else (244, 206, 132)
+            blend(px_i, py_i, c[0], c[1], c[2], a)
+            lit_count += 1
+
+    # 4. Blooming & bloomed rose + sepals + stem + falling petals
+    if t >= 9.15:
+        bloom_raw = clamp((t - 9.45) / 4.15)
+        bloom = ease_out_cubic(bloom_raw)
+        stem_p = ease_out_quart((t - 9.25) / 2.20)
+        sepal_p = smoothstep(0.45, 0.85, bloom_raw)
+        sway = math.sin((t - 13.0) * 0.95) * 1.1 if t > 13.0 else 0.0
+
+        head_cx = cx + sway
+        head_cy = ph * 0.36
+        max_r = min(pw * 0.24, ph * 0.255)
+        stem_top = head_cy + max_r * 0.82
+        stem_len = max(8.0, (ph - stem_top - 6.0) * 0.94)
+        stem_bot = stem_top + stem_len * stem_p
+        mist_a = smoothstep(9.15, 10.10, t)
+
+        min_x = max(0, int(head_cx - max_r - 3))
+        max_x = min(pw - 1, int(head_cx + max_r + 3))
+        min_y = max(0, int(head_cy - max_r - 3))
+        max_y = min(ph - 1, int(stem_bot + 2))
+
+        for y in range(min_y, max_y + 1):
+            py = y + 0.5
+            for x in range(min_x, max_x + 1):
+                px = x + 0.5
+                seed = seeds[y * pw + x]
+                grain = 0.90 + 0.20 * seed
+
+                drawn = False
+                col = (0, 0, 0)
+                local_a = mist_a
+
+                dx = px - head_cx
+                dy = (py - head_cy) * 0.96
+                dist = math.hypot(dx, dy)
+                theta = math.atan2(dy, dx)
+                crown = rose_crown_radius(theta)
+                rho = dist / max(0.001, max_r * crown)
+
+                if rho <= 1.04 and bloom > 0.01:
+                    t_rot = theta + (1.0 - bloom) * 0.55
+                    if rho <= lerp(0.18, 1.02, bloom):
+                        found = None
+                        for k, (lr, lm, lamp, lphase, lbase, lrim) in enumerate(PETAL_LAYERS):
+                            lg = clamp((bloom - k * 0.085) / 0.52)
+                            if lg <= 0.02:
+                                continue
+                            scaled_r = lr * lerp(0.35, 1.0, ease_out_cubic(lg))
+                            edge = scaled_r * (1.0 + lamp * math.cos(lm * t_rot + lphase))
+                            if rho <= edge:
+                                found = (k, lbase, lrim, clamp(rho / max(0.001, edge)))
+                                break
+
+                        if found is not None:
+                            k, lbase, lrim, frac = found
+                            p_lum = lbase + (lrim - lbase) * (frac ** 2.35)
+                            p_lum *= 0.40 + 0.60 * smoothstep(0.0, 0.30, frac)
+                            edge_line = smoothstep(0.82, 0.99, frac)
+                            p_lum += edge_line * 0.32
+                            if rho < 0.36:
+                                swirl = math.sin(7.0 * t_rot + 26.0 * rho - t * 0.45)
+                                p_lum += 0.28 * max(-0.4, swirl) * (1.0 - rho / 0.36)
+                            light_dir = clamp(0.92 - (dx / max_r) * 0.12 - (dy / max_r) * 0.18, 0.66, 1.18)
+                            p_lum *= light_dir * grain
+                            rim_boost = edge_line * (0.98 if k == 5 else 0.76)
+                            if k == 5 and frac > 0.93:
+                                local_a *= smoothstep(1.0, 0.90, frac)
+                            if not (bloom_raw < 0.35 and seed > 0.38 + bloom_raw * 1.8):
+                                col = rose_petal_color(clamp(p_lum, 0.08, 1.0), rim_boost)
+                                drawn = True
+
+                if not drawn and sepal_p > 0.02:
+                    sep_y_base = head_cy + max_r * 0.87
+                    dy_sep = py - sep_y_base
+                    if -2.5 <= dy_sep <= 3.5:
+                        adx = abs(px - head_cx)
+                        span_l = max_r * 0.58 * sepal_p
+                        span_r = max_r * 0.50 * sepal_p
+                        in_l = px <= head_cx and adx <= span_l and abs(dy_sep + (adx / max(1.0, span_l)) ** 2 * 1.6) < 2.2 * (1.0 - adx / max(1.0, span_l * 1.25))
+                        in_r = px >= head_cx and adx <= span_r and abs(dy_sep + (adx / max(1.0, span_r)) ** 2 * 1.6) < 2.2 * (1.0 - adx / max(1.0, span_r * 1.25))
+                        if in_l or in_r:
+                            lum = clamp((0.46 + 0.36 * (1.0 - adx / max(1.0, max_r * 0.6))) * grain, 0.2, 0.98)
+                            col = leaf_color(lum)
+                            local_a = sepal_p
+                            drawn = True
+
+                if not drawn and stem_p > 0.02 and stem_top - 0.5 <= py <= stem_bot:
+                    v = clamp((py - stem_top) / max(1.0, stem_len))
+                    stem_x = head_cx - 0.8 + math.sin(v * math.pi * 1.05) * 1.2 + sway * (1.0 - v) * 0.45
+                    half_w = lerp(max(2.2, max_r * 0.14), 0.9, v ** 0.72)
+                    dist_x = abs(px - stem_x)
+                    if dist_x <= half_w:
+                        cyl = math.cos((dist_x / half_w) * math.pi * 0.48)
+                        hl = math.exp(-(((px - (stem_x - half_w * 0.25)) / max(0.4, half_w * 0.6)) ** 2))
+                        fade_tip = 1.0 - smoothstep(0.70, 1.0, v)
+                        lum = clamp((0.24 + 0.36 * cyl + 0.30 * hl) * (0.45 + 0.55 * fade_tip) * grain, 0.14, 0.98)
+                        col = leaf_color(lum)
+                        local_a = mist_a * clamp(fade_tip * 1.35, 0.20, 1.0)
+                        drawn = True
+
+                if not drawn or local_a <= 0.05:
+                    continue
+
+                blend(x, y, col[0], col[1], col[2], local_a)
+                lit_count += 1
+
+        if t >= 12.2:
+            gf = smoothstep(12.2, 13.6, t)
+            scale = min(pw, ph)
+            for ox, sy, spd, sway_amp, sway_freq, phs, delay in pre.petals:
+                elapsed = t - 12.2 - delay * 0.45
+                if elapsed < 0.0:
+                    continue
+                cycle = 0.55
+                dist = (elapsed * spd) % cycle
+                prog = dist / cycle
+                fx = head_cx + (ox + math.sin(elapsed * sway_freq + phs) * sway_amp) * scale
+                fy = ph * (0.44 + sy * 0.65) + dist * ph * 0.62
+                if fy >= ph - 3:
+                    continue
+                a = math.sin(prog * math.pi) * gf
+                if a < 0.10:
+                    continue
+                xx = int(round(fx))
+                if 0 <= xx < pw:
+                    for oy in (-1, 0, 1):
+                        yy = int(round(fy + oy))
+                        if 0 <= yy < ph:
+                            blend(xx, yy, 255, 58, 76, a * (1.0 if oy == 0 else 0.55))
+
+    # 5. Fast optical bloom pass (downsample 2x -> separable 5-tap blur -> additive composite)
+    bw = max((pw + 1) // 2, 1)
+    bh = max((ph + 1) // 2, 1)
+    bn = bw * bh
+    br = [0.0] * bn
+    bg_b = [0.0] * bn
+    bb = [0.0] * bn
+    for by in range(bh):
+        y0 = by * 2
+        y1 = y0 + 1 if y0 + 1 < ph else y0
+        for bx in range(bw):
+            x0 = bx * 2
+            x1 = x0 + 1 if x0 + 1 < pw else x0
+            i00 = y0 * pw + x0
+            i10 = y0 * pw + x1
+            i01 = y1 * pw + x0
+            i11 = y1 * pw + x1
+            bi = by * bw + bx
+            br[bi] = (pr[i00] + pr[i10] + pr[i01] + pr[i11]) * 0.25
+            bg_b[bi] = (pg[i00] + pg[i10] + pg[i01] + pg[i11]) * 0.25
+            bb[bi] = (pb[i00] + pb[i10] + pb[i01] + pb[i11]) * 0.25
+
+    tr = [0.0] * bn
+    tg = [0.0] * bn
+    tb = [0.0] * bn
+    for by in range(bh):
+        row = by * bw
+        for bx in range(bw):
+            xm2 = bx - 2 if bx >= 2 else 0
+            xm1 = bx - 1 if bx >= 1 else 0
+            xp1 = bx + 1 if bx + 1 < bw else bw - 1
+            xp2 = bx + 2 if bx + 2 < bw else bw - 1
+            bi = row + bx
+            tr[bi] = (br[row + xm2] + 4.0 * br[row + xm1] + 6.0 * br[bi] + 4.0 * br[row + xp1] + br[row + xp2]) * 0.0625
+            tg[bi] = (bg_b[row + xm2] + 4.0 * bg_b[row + xm1] + 6.0 * bg_b[bi] + 4.0 * bg_b[row + xp1] + bg_b[row + xp2]) * 0.0625
+            tb[bi] = (bb[row + xm2] + 4.0 * bb[row + xm1] + 6.0 * bb[bi] + 4.0 * bb[row + xp1] + bb[row + xp2]) * 0.0625
+
+    for by in range(bh):
+        ym2 = (by - 2 if by >= 2 else 0) * bw
+        ym1 = (by - 1 if by >= 1 else 0) * bw
+        y0 = by * bw
+        yp1 = (by + 1 if by + 1 < bh else bh - 1) * bw
+        yp2 = (by + 2 if by + 2 < bh else bh - 1) * bw
+        for bx in range(bw):
+            bi = y0 + bx
+            br[bi] = (tr[ym2 + bx] + 4.0 * tr[ym1 + bx] + 6.0 * tr[bi] + 4.0 * tr[yp1 + bx] + tr[yp2 + bx]) * 0.0625
+            bg_b[bi] = (tg[ym2 + bx] + 4.0 * tg[ym1 + bx] + 6.0 * tg[bi] + 4.0 * tg[yp1 + bx] + tg[yp2 + bx]) * 0.0625
+            bb[bi] = (tb[ym2 + bx] + 4.0 * tb[ym1 + bx] + 6.0 * tb[bi] + 4.0 * tb[yp1 + bx] + tb[yp2 + bx]) * 0.0625
+
+    bloom_gain = 0.56
+    for y in range(ph):
+        by_row = (y // 2) * bw
+        y_row = y * pw
+        for x in range(pw):
+            bi = by_row + (x // 2)
+            i = y_row + x
+            pr[i] += br[bi] * bloom_gain
+            pg[i] += bg_b[bi] * bloom_gain
+            pb[i] += bb[bi] * bloom_gain
+
+    # 6. HUD overlay text
+    phase = phase_label(t)
+    hud_y = art_h - 3
+    if hud_y >= 1:
+        for i, ch in enumerate(credit[: max(1, art_w - 4)]):
+            text_overlays[(2 + i, hud_y)] = (ch, (126, 126, 134), 0.9)
+        for i, ch in enumerate("letter   "):
+            text_overlays[(2 + i, hud_y + 1)] = (ch, (104, 104, 112), 0.9)
+        for i, ch in enumerate(phase):
+            text_overlays[(11 + i, hud_y + 1)] = (ch, (232, 226, 218), 0.9)
+        for i, ch in enumerate("letters  "):
+            text_overlays[(2 + i, hud_y + 2)] = (ch, (104, 104, 112), 0.9)
+        for i, ch in enumerate(f"{lit_count:,}"):
+            text_overlays[(11 + i, hud_y + 2)] = (ch, (232, 226, 218), 0.9)
+
+    # 7. Pack pixel pairs into half-block (▀) rows with ANSI deduplication
+    out: List[str] = []
+    for cy_cell in range(art_h):
+        row_top = (cy_cell * 2) * pw
+        row_bot = row_top + pw
+        parts: List[str] = []
+        cur_fg: Optional[RGB] = None
+        cur_bg: Optional[RGB] = None
+
+        for cx_cell in range(art_w):
+            it = row_top + cx_cell
+            ib = row_bot + cx_cell
+            ov = text_overlays.get((cx_cell, cy_cell))
+
+            if ov is not None:
+                ch, ov_fg, darken = ov
+                cf = ov_fg
+                cb = quantize_rgb(
+                    (pr[it] + pr[ib]) * 0.5 * darken,
+                    (pg[it] + pg[ib]) * 0.5 * darken,
+                    (pb[it] + pb[ib]) * 0.5 * darken,
+                )
+            else:
+                c_top = quantize_rgb(pr[it], pg[it], pb[it])
+                c_bot = quantize_rgb(pr[ib], pg[ib], pb[ib])
+                if c_top == c_bot:
+                    ch = " "
+                    cf = cur_fg
+                    cb = c_top
+                else:
+                    ch = "▀"
+                    cf = c_top
+                    cb = c_bot
+
+            if cf != cur_fg or cb != cur_bg:
+                codes = []
+                if cf != cur_fg and cf is not None:
+                    codes.append(f"38;2;{cf[0]};{cf[1]};{cf[2]}")
+                if cb != cur_bg and cb is not None:
+                    codes.append(f"48;2;{cb[0]};{cb[1]};{cb[2]}")
+                if codes:
+                    parts.append(f"\x1b[{';'.join(codes)}m")
+                cur_fg = cf
+                cur_bg = cb
+            parts.append(ch)
+        parts.append(RESET)
+        out.append("".join(parts))
+
+    # 8. Compact simulated `py letter.py` footer panel
+    if use_code:
+        out.append(f"\x1b[38;2;48;48;56m{'─' * art_w}{RESET}")
+        status_label = "paused" if paused else f"hd · {fps} fps"
+        dot_col = "217;160;91" if paused else "92;230;154"
+        left_hdr = " py letter.py"
+        right_hdr = f"● {status_label} "
+        gap = max(1, art_w - len(left_hdr) - len(right_hdr))
+        out.append(
+            f"\x1b[38;2;165;165;172m{left_hdr}"
+            f"{' ' * gap}"
+            f"\x1b[38;2;{dot_col}m● "
+            f"\x1b[38;2;125;125;132m{status_label} {RESET}"
+        )
+
+        active_idx = 0
+        for i, (_, _, st, _) in enumerate(code_lines):
+            if t >= st:
+                active_idx = i
+        _, full_text, st, en = code_lines[active_idx]
+        prog = clamp((t - st) / max(0.05, en - st))
+        typed = len(full_text) if t >= en else int(len(full_text) * prog)
+        max_vis = 3
+        start_idx = max(0, min(len(code_lines) - max_vis, active_idx - (max_vis - 1)))
+
+        for i in range(start_idx, start_idx + max_vis):
+            if i > active_idx or i >= len(code_lines):
+                out.append(" " * art_w)
+                continue
+            lnum, ltxt, _, _ = code_lines[i]
+            visible = ltxt if i < active_idx else ltxt[:typed]
+            max_txt = max(1, art_w - 7)
+            if len(visible) > max_txt:
+                visible = visible[:max_txt]
+            show_cur = i == active_idx and int(t * 2.5) % 2 == 0
+            cur_str = f"\x1b[38;2;255;91;110m█{RESET}" if show_cur else ""
+            pad = max(0, art_w - 5 - len(visible) - (1 if show_cur else 0))
+            out.append(
+                f"\x1b[38;2;88;88;96m {lnum:2d}  "
+                f"\x1b[38;2;222;214;206m{visible}{cur_str}"
+                f"{' ' * pad}{RESET}"
+            )
+
+    return HOME + "\r\n".join(out)
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="24-bit ANSI ASCII letter & rose terminal animation")
     p.add_argument("--fps", type=int, default=24, help="Target frames per second (default: 24)")
     p.add_argument("--speed", type=float, default=1.0, help="Playback speed multiplier (default: 1.0)")
     p.add_argument("--once", action="store_true", help="Play once and wait on the bloomed rose")
     p.add_argument("--at", type=float, default=None, help="Hold at a specific timestamp in seconds (0..17)")
+    p.add_argument("--hd", action="store_true", help="HD half-block mode with bloom glow (default)")
+    p.add_argument("--classic", action="store_true", help="Classic character-matrix ASCII mode")
     p.add_argument("--line1", default=DEFAULT_LINES[0], help="Salutation line")
     p.add_argument("--line2", default=DEFAULT_LINES[1], help="Message line 2")
     p.add_argument("--line3", default=DEFAULT_LINES[2], help="Message line 3")
     p.add_argument("--line4", default=DEFAULT_LINES[3], help="Message line 4")
     p.add_argument("--credit", default=DEFAULT_CREDIT, help="HUD watermark line")
-    p.add_argument("--ascii", action="store_true", help="Use pure ASCII characters only")
+    p.add_argument("--ascii", action="store_true", help="Use pure ASCII characters only (implies --classic)")
     p.add_argument("--no-code", action="store_true", help="Hide the simulated bottom code panel")
     return p.parse_args()
 
@@ -905,6 +1465,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     enable_windows_ansi()
+    use_hd = (not args.classic) and (not args.ascii)
 
     # Best-effort UTF-8 output so Unicode glyphs work cleanly
     try:
@@ -927,10 +1488,16 @@ def main() -> int:
             t_hold = clamp(args.at, 0.0, TOTAL_DURATION)
             while True:
                 sz = shutil.get_terminal_size((88, 36))
-                buf = render_frame(
-                    t_hold, sz.columns, sz.lines, lines, args.credit,
-                    code_lines, pre, fps, args.ascii, not args.no_code, paused=True,
-                )
+                if use_hd:
+                    buf = render_frame_hd(
+                        t_hold, sz.columns, sz.lines, lines, args.credit,
+                        code_lines, pre, fps, not args.no_code, paused=True,
+                    )
+                else:
+                    buf = render_frame(
+                        t_hold, sz.columns, sz.lines, lines, args.credit,
+                        code_lines, pre, fps, args.ascii, not args.no_code, paused=True,
+                    )
                 sys.stdout.write(buf)
                 sys.stdout.flush()
                 time.sleep(0.25)
@@ -948,10 +1515,16 @@ def main() -> int:
                 finished_once = False
 
             sz = shutil.get_terminal_size((88, 36))
-            buf = render_frame(
-                t, sz.columns, sz.lines, lines, args.credit,
-                code_lines, pre, fps, args.ascii, not args.no_code, paused=finished_once,
-            )
+            if use_hd:
+                buf = render_frame_hd(
+                    t, sz.columns, sz.lines, lines, args.credit,
+                    code_lines, pre, fps, not args.no_code, paused=finished_once,
+                )
+            else:
+                buf = render_frame(
+                    t, sz.columns, sz.lines, lines, args.credit,
+                    code_lines, pre, fps, args.ascii, not args.no_code, paused=finished_once,
+                )
             sys.stdout.write(buf)
             sys.stdout.flush()
 
