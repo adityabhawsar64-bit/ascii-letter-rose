@@ -9,10 +9,12 @@
 #
 # Options:
 #   ruby letter.rb --once
+#   ruby letter.rb --hd        # HD half-block + bloom mode (default)
+#   ruby letter.rb --classic   # classic character-matrix mode
 #   ruby letter.rb --at 6.8
 #   ruby letter.rb --fps 24 --speed 1.0
 #   ruby letter.rb --line1 "My dear nikkaa," --line2 "some words fade,"
-#   ruby letter.rb --ascii
+#   ruby letter.rb --ascii     # pure ASCII characters (implies --classic)
 #   ruby letter.rb --no-code
 
 require 'optparse'
@@ -828,6 +830,602 @@ def render_frame(t, term_w, term_h, lines, credit, code_lines, pre, fps, ascii_o
 end
 
 # ---------------------------------------------------------------------------
+# HD half-block (▀) renderer with true 2x vertical resolution & bloom glow
+# ---------------------------------------------------------------------------
+
+def render_frame_hd(t, term_w, term_h, lines, credit, code_lines, pre, fps, show_code, paused)
+  use_code = show_code && term_h >= 28
+  code_rows = use_code ? 4 : 0
+  header_rows = use_code ? 1 : 0
+  art_h = [14, term_h - code_rows - header_rows - 1].max
+  art_w = [36, term_w - 1].max
+
+  pw = art_w
+  ph = art_h * 2 # 2 square-ish pixels per terminal cell!
+  n_pix = pw * ph
+
+  pr = Array.new(n_pix, 2.0)
+  pg = Array.new(n_pix, 2.0)
+  pb = Array.new(n_pix, 4.0)
+  seeds = pre.seeds(pw, ph)
+
+  # 1. Background starfield
+  pre.stars.each do |sx, sy, base_a, spd, phs, warm|
+    gx = (sx * pw).to_i
+    gy = (sy * ph).to_i
+    next unless gx >= 0 && gx < pw && gy >= 0 && gy < ph
+
+    tw = 0.55 + 0.45 * Math.sin(t * spd + phs)
+    a = base_a * tw * 1.45
+    idx = gy * pw + gx
+    if warm
+      pr[idx] += 255.0 * a
+      pg[idx] += 210.0 * a
+      pb[idx] += 196.0 * a
+    else
+      pr[idx] += 215.0 * a
+      pg[idx] += 224.0 * a
+      pb[idx] += 242.0 * a
+    end
+  end
+
+  cx = pw * 0.5
+  unit = [pw * 0.90, ph * 0.90].min
+  lit_count = 0
+  text_overlays = {} # [cell_x, cell_y] => [ch, fg_rgb, darken]
+
+  # Helper to blend a pixel with alpha
+  blend = lambda do |x, y, r, g, b, a|
+    idx = y * pw + x
+    ia = 1.0 - a
+    pr[idx] = pr[idx] * ia + r * a
+    pg[idx] = pg[idx] * ia + g * a
+    pb[idx] = pb[idx] * ia + b * a
+  end
+
+  # 2. Envelope, wax heart seal, and rising paper (1:1 square pixel coords!)
+  env_alpha = t < 8.0 ? 1.0 : 1.0 - smoothstep(8.0, 9.05, t)
+  if env_alpha > 0.02
+    open_p = ease_in_out_cubic((t - 2.65) / 1.45)
+    rise_p = ease_in_out_cubic((t - 3.65) / 2.20)
+
+    cy = ph * lerp(0.49, 0.59, rise_p)
+    longest_line = lines.map(&:length).max || 14
+    min_hw = [pw * 0.43, ((longest_line + 6) / 1.66) * 0.5].min
+    hw = [min_hw, [pw * 0.36, unit * 0.34].min].max
+    hh = [hw * 0.62, ph * 0.25].min
+    left = cx - hw
+    right = cx + hw
+    top = cy - hh
+    bottom = cy + hh
+    tip_y = cy + hh * 0.24
+
+    flap_angle = open_p * Math::PI
+    cos_a = Math.cos(flap_angle)
+    flap_open = open_p > 0.5
+    flap_tip_y = top + ((tip_y - top) + (flap_open ? hh * 0.34 : 0.0)) * cos_a
+
+    paper_w = hw * 1.66
+    paper_h = hh * 2.30
+    paper_left = cx - paper_w * 0.5
+    paper_right = cx + paper_w * 0.5
+    paper_top = lerp(top + hh * 0.22, top - hh * 1.24, rise_p)
+    paper_bottom = paper_top + paper_h
+
+    seal_vis = clamp(1.0 - smoothstep(2.45, 3.05, t))
+    seal_pulse = 0.90 + 0.10 * Math.sin(t * 3.4)
+    seal_r = [3.6, hw * 0.15].max
+    text_alpha = rise_p > 0.25 ? smoothstep(0.32, 0.88, rise_p) * env_alpha : 0.0
+
+    min_x = [0, (left - 2).to_i].max
+    max_x = [pw - 1, (right + 2).to_i].min
+    min_y = [0, ([top, flap_tip_y, paper_top].min - 2).to_i].max
+    max_y = [ph - 1, (bottom + 2).to_i].min
+
+    (min_y..max_y).each do |y|
+      row_stripe = 0.90 + 0.10 * Math.sin(y * 1.45)
+      py = y + 0.5
+      (min_x..max_x).each do |x|
+        px = x + 0.5
+        seed = seeds[y * pw + x]
+        grain = 0.92 + 0.16 * seed
+
+        drawn = false
+        lum = 0.0
+        col = nil
+
+        if seal_vis > 0.05
+          dx = px - cx
+          dy = py - tip_y
+          d = Math.hypot(dx, dy)
+          if d <= seal_r
+            nx = dx / seal_r
+            ny = dy / seal_r
+            hv = heart_field(nx * 1.15, ny * 1.15)
+            rim = smoothstep(0.70, 1.0, d / seal_r)
+            emboss = hv < 0.0 ? 0.30 + 0.45 * (1.0 - clamp(hv.abs * 2.0)) : 0.0
+            shade = 0.48 + 0.22 * (1.0 - d / seal_r) + 0.14 * (-nx * 0.5 - ny * 0.6)
+            lum = clamp(shade + rim * 0.28 + emboss * 0.36) * seal_pulse
+            col = seal_color(lum, hv < 0.04)
+            drawn = !(seal_vis < 0.99 && seed > seal_vis)
+          end
+        end
+
+        if !drawn && px >= left && px <= right && py >= top && py <= bottom
+          d_left = (px - left).abs
+          d_right = (px - right).abs
+          d_bottom = (py - bottom).abs
+          d_top = (py - top).abs
+          d_bl = dist_to_seg(px, py, left, bottom, cx, cy - 0.2)
+          d_br = dist_to_seg(px, py, right, bottom, cx, cy - 0.2)
+          d_tl = dist_to_seg(px, py, left, top, cx, flap_tip_y)
+          d_tr = dist_to_seg(px, py, right, top, cx, flap_tip_y)
+
+          in_top_flap = !flap_open && in_triangle(px, py, left, top, right, top, cx, flap_tip_y)
+          in_bot_tri = in_triangle(px, py, left, bottom, right, bottom, cx, cy - 0.2)
+          in_side_tri =
+            in_triangle(px, py, left, top, left, bottom, cx, cy - 0.2) ||
+            in_triangle(px, py, right, top, right, bottom, cx, cy - 0.2)
+          on_paper =
+            rise_p > 0.02 &&
+            px >= paper_left && px <= paper_right &&
+            py >= paper_top && py <= paper_bottom
+          occluded = in_bot_tri || in_side_tri
+
+          if in_top_flap
+            u = (px - cx) / [1.0, hw].max
+            v = (py - top) / [1.0, tip_y - top].max
+            bevel = [d_tl, d_tr, d_top].min
+            edge_glow = bevel < 1.6 ? (1.0 - bevel / 1.6) * 0.68 : 0.0
+            lum = (0.34 + 0.22 * (1.0 - clamp(v)) + 0.14 * (1.0 - u.abs) + edge_glow) * row_stripe * grain
+            col = gold_color(lum)
+            drawn = true
+          elsif on_paper && !occluded && py < [top + 1.0, cy - 0.2].max
+            d_pb = [(px - paper_left).abs, (px - paper_right).abs, (py - paper_top).abs].min
+            b_glow = d_pb < 1.5 ? (1.0 - d_pb / 1.5) * 0.56 : 0.0
+            lum = (0.42 + 0.10 * row_stripe + b_glow) * (0.88 + 0.12 * Math.sin(py * 0.72)) * grain
+            col = paper_color(lum)
+            drawn = true
+          elsif occluded || (!flap_open && py >= top)
+            border = [d_left, d_right, d_bottom].min
+            b_glow = border < 1.6 ? (1.0 - border / 1.6) * 0.68 : 0.0
+            f_min = [d_bl, d_br].min
+            f_glow = f_min < 1.5 ? (1.0 - f_min / 1.5) * 0.58 : 0.0
+            inner = in_bot_tri ? 0.36 : 0.27
+            vig = 1.0 - Math.hypot((px - cx) / [1.0, hw].max, (py - cy) / [1.0, hh].max) * 0.22
+            lum = (inner * vig + b_glow + f_glow) * row_stripe * grain
+            lum = 0.66 if !in_bot_tri && !in_side_tri && d_top < 1.3
+            col = gold_color(lum)
+            drawn = true
+          elsif flap_open
+            lum = (0.19 + 0.05 * row_stripe) * grain
+            col = [lum * 168, lum * 72, lum * 68]
+            drawn = true
+          end
+        end
+
+        if !drawn && rise_p > 0.02 && px >= paper_left && px <= paper_right && py >= paper_top && py <= top
+          d_pb = [(px - paper_left).abs, (px - paper_right).abs, (py - paper_top).abs].min
+          b_glow = d_pb < 1.5 ? (1.0 - d_pb / 1.5) * 0.62 : 0.0
+          p_shade = 0.40 + 0.12 * (1.0 - (py - paper_top) / [1.0, paper_h].max)
+          lined = 0.87 + 0.13 * Math.sin(py * 0.72)
+          lum = p_shade * lined * grain + b_glow
+          if text_alpha > 0.05
+            rel_y = (py - paper_top) / [1.0, paper_h].max
+            lum *= lerp(1.0, 0.52, text_alpha) if rel_y > 0.12 && rel_y < 0.74
+          end
+          col = paper_color(lum)
+          drawn = true
+        end
+
+        if !drawn && flap_open && in_triangle(px, py, left, top, right, top, cx, flap_tip_y)
+          d_edge = [
+            dist_to_seg(px, py, left, top, cx, flap_tip_y),
+            dist_to_seg(px, py, right, top, cx, flap_tip_y)
+          ].min
+          if d_edge < 1.6
+            lum = 0.48 + (1.0 - d_edge / 1.6) * 0.58
+            col = gold_color(lum)
+          else
+            lum = (0.30 + 0.08 * row_stripe) * grain
+            col = [lum * 172, lum * 74, lum * 70]
+          end
+          drawn = true
+        end
+
+        next unless drawn
+
+        blend.call(x, y, col[0], col[1], col[2], env_alpha)
+        lit_count += 1
+      end
+    end
+
+    if text_alpha > 0.08
+      p_top_cell = (paper_top * 0.5).round
+      p_left_i = paper_left.round
+      p_w_i = [1, paper_w.round].max
+      p_h_cell = [1, (paper_h * 0.5).round].max
+
+      msg_specs = [
+        [lines[0], 0.21, :left,   4.15],
+        [lines[1], 0.41, :center, 4.55],
+        [lines[2], 0.55, :center, 4.90],
+        [lines[3], 0.69, :center, 5.25]
+      ]
+      msg_specs.each do |msg_text, frac_y, align, delay|
+        next if msg_text.empty?
+
+        fade = smoothstep(delay, delay + 0.65, t) * text_alpha
+        next if fade <= 0.06
+
+        ty = p_top_cell + [1, (p_h_cell * frac_y).round].max
+        tx = if align == :left
+               p_left_i + [2, (p_w_i * 0.08).to_i].max
+             else
+               p_left_i + [0, (p_w_i - msg_text.length) / 2].max
+             end
+        text_col = scale_rgb([255, 248, 232], fade)
+        msg_text.each_char.with_index do |ch, i|
+          cx_i = tx + i
+          next unless cx_i >= 0 && cx_i < art_w && ty >= 0 && ty < art_h
+
+          text_overlays[[cx_i, ty]] = [ch, text_col, 0.45]
+        end
+      end
+    end
+  end
+
+  # 3. Dissolve transition particles
+  if t >= 8.15 && t <= 10.60
+    p = clamp((t - 8.15) / 2.25)
+    span_x = pw * 0.86
+    span_y = ph * 0.86
+    pre.dissolve.each do |sx, sy, tx, ty, _ch, life_start, is_crimson|
+      local = clamp((p - life_start * 0.45) / 0.72)
+      next if local <= 0.0 || local >= 1.0
+
+      eased = ease_in_out_cubic(local)
+      px = (cx + lerp(sx, tx, eased) * span_x + Math.sin(t * 2.5 + life_start * 20.0) * 1.2).round
+      py = (ph * 0.44 + lerp(sy, ty, eased) * span_y).round
+      next unless px >= 0 && px < pw && py >= 0 && py < ph
+
+      a = Math.sin(local * Math::PI)
+      next if a < 0.08
+
+      c = is_crimson ? [252, 92, 106] : [244, 206, 132]
+      blend.call(px, py, c[0], c[1], c[2], a)
+      lit_count += 1
+    end
+  end
+
+  # 4. Blooming & bloomed rose + sepals + stem + falling petals (1:1 square pixels!)
+  if t >= 9.15
+    bloom_raw = clamp((t - 9.45) / 4.15)
+    bloom = ease_out_cubic(bloom_raw)
+    stem_p = ease_out_quart((t - 9.25) / 2.20)
+    sepal_p = smoothstep(0.45, 0.85, bloom_raw)
+    sway = t > 13.0 ? Math.sin((t - 13.0) * 0.95) * 1.1 : 0.0
+
+    head_cx = cx + sway
+    head_cy = ph * 0.36
+    max_r = [pw * 0.24, ph * 0.255].min
+    stem_top = head_cy + max_r * 0.82
+    stem_len = [8.0, (ph - stem_top - 6.0) * 0.94].max
+    stem_bot = stem_top + stem_len * stem_p
+    mist_a = smoothstep(9.15, 10.10, t)
+
+    min_x = [0, (head_cx - max_r - 3).to_i].max
+    max_x = [pw - 1, (head_cx + max_r + 3).to_i].min
+    min_y = [0, (head_cy - max_r - 3).to_i].max
+    max_y = [ph - 1, (stem_bot + 2).to_i].min
+
+    (min_y..max_y).each do |y|
+      py = y + 0.5
+      (min_x..max_x).each do |x|
+        px = x + 0.5
+        seed = seeds[y * pw + x]
+        grain = 0.90 + 0.20 * seed
+
+        drawn = false
+        col = nil
+        local_a = mist_a
+
+        dx = px - head_cx
+        dy = (py - head_cy) * 0.96
+        dist = Math.hypot(dx, dy)
+        theta = Math.atan2(dy, dx)
+        crown = rose_crown_radius(theta)
+        rho = dist / [0.001, max_r * crown].max
+
+        if rho <= 1.04 && bloom > 0.01
+          t_rot = theta + (1.0 - bloom) * 0.55
+          if rho <= lerp(0.18, 1.02, bloom)
+            found = nil
+            PETAL_LAYERS.each_with_index do |(lr, lm, lamp, lphase, lbase, lrim), k|
+              lg = clamp((bloom - k * 0.085) / 0.52)
+              next if lg <= 0.02
+
+              scaled_r = lr * lerp(0.35, 1.0, ease_out_cubic(lg))
+              edge = scaled_r * (1.0 + lamp * Math.cos(lm * t_rot + lphase))
+              if rho <= edge
+                found = [k, lbase, lrim, clamp(rho / [0.001, edge].max)]
+                break
+              end
+            end
+
+            if found
+              k, lbase, lrim, frac = found
+              p_lum = lbase + (lrim - lbase) * (frac**2.35)
+              p_lum *= 0.40 + 0.60 * smoothstep(0.0, 0.30, frac)
+              edge_line = smoothstep(0.82, 0.99, frac)
+              p_lum += edge_line * 0.32
+              if rho < 0.36
+                swirl = Math.sin(7.0 * t_rot + 26.0 * rho - t * 0.45)
+                p_lum += 0.28 * [swirl, -0.4].max * (1.0 - rho / 0.36)
+              end
+              light_dir = clamp(0.92 - (dx / max_r) * 0.12 - (dy / max_r) * 0.18, 0.66, 1.18)
+              p_lum *= light_dir * grain
+              rim_boost = edge_line * (k == 5 ? 0.98 : 0.76)
+              local_a *= smoothstep(1.0, 0.90, frac) if k == 5 && frac > 0.93
+              unless bloom_raw < 0.35 && seed > 0.38 + bloom_raw * 1.8
+                col = rose_petal_color(clamp(p_lum, 0.08, 1.0), rim_boost)
+                drawn = true
+              end
+            end
+          end
+        end
+
+        if !drawn && sepal_p > 0.02
+          sep_y_base = head_cy + max_r * 0.87
+          dy_sep = py - sep_y_base
+          if dy_sep >= -2.5 && dy_sep <= 3.5
+            adx = (px - head_cx).abs
+            span_l = max_r * 0.58 * sepal_p
+            span_r = max_r * 0.50 * sepal_p
+            in_l = px <= head_cx && adx <= span_l &&
+                   (dy_sep + (adx / [1.0, span_l].max)**2 * 1.6).abs < 2.2 * (1.0 - adx / [1.0, span_l * 1.25].max)
+            in_r = px >= head_cx && adx <= span_r &&
+                   (dy_sep + (adx / [1.0, span_r].max)**2 * 1.6).abs < 2.2 * (1.0 - adx / [1.0, span_r * 1.25].max)
+            if in_l || in_r
+              lum = clamp((0.46 + 0.36 * (1.0 - adx / [1.0, max_r * 0.6].max)) * grain, 0.2, 0.98)
+              col = leaf_color(lum)
+              local_a = sepal_p
+              drawn = true
+            end
+          end
+        end
+
+        if !drawn && stem_p > 0.02 && py >= stem_top - 0.5 && py <= stem_bot
+          v = clamp((py - stem_top) / [1.0, stem_len].max)
+          stem_x = head_cx - 0.8 + Math.sin(v * Math::PI * 1.05) * 1.2 + sway * (1.0 - v) * 0.45
+          half_w = lerp([2.2, max_r * 0.14].max, 0.9, v**0.72)
+          dist_x = (px - stem_x).abs
+          if dist_x <= half_w
+            cyl = Math.cos((dist_x / half_w) * Math::PI * 0.48)
+            hl = Math.exp(-(((px - (stem_x - half_w * 0.25)) / [0.4, half_w * 0.6].max)**2))
+            fade_tip = 1.0 - smoothstep(0.70, 1.0, v)
+            lum = clamp((0.24 + 0.36 * cyl + 0.30 * hl) * (0.45 + 0.55 * fade_tip) * grain, 0.14, 0.98)
+            col = leaf_color(lum)
+            local_a = mist_a * clamp(fade_tip * 1.35, 0.20, 1.0)
+            drawn = true
+          end
+        end
+
+        next if !drawn || local_a <= 0.05
+
+        blend.call(x, y, col[0], col[1], col[2], local_a)
+        lit_count += 1
+      end
+    end
+
+    # Soft elongated glowing crimson falling petals
+    if t >= 12.2
+      gf = smoothstep(12.2, 13.6, t)
+      scale = [pw, ph].min
+      pre.petals.each do |ox, sy, spd, sway_amp, sway_freq, phs, delay|
+        elapsed = t - 12.2 - delay * 0.45
+        next if elapsed < 0.0
+
+        cycle = 0.55
+        dist = (elapsed * spd) % cycle
+        prog = dist / cycle
+        fx = head_cx + (ox + Math.sin(elapsed * sway_freq + phs) * sway_amp) * scale
+        fy = ph * (0.44 + sy * 0.65) + dist * ph * 0.62
+        next if fy >= ph - 3
+
+        a = Math.sin(prog * Math::PI) * gf
+        next if a < 0.10
+
+        (-1..1).each do |oy|
+          yy = (fy + oy).round
+          next unless yy >= 0 && yy < ph
+
+          xx = fx.round
+          next unless xx >= 0 && xx < pw
+
+          pa = a * (oy.zero? ? 1.0 : 0.55)
+          blend.call(xx, yy, 255, 58, 76, pa)
+        end
+      end
+    end
+  end
+
+  # 5. Fast optical bloom pass (downsample 2x -> separable 5-tap blur -> additive composite)
+  bw = [(pw + 1) / 2, 1].max
+  bh = [(ph + 1) / 2, 1].max
+  bn = bw * bh
+  br = Array.new(bn, 0.0)
+  bg_b = Array.new(bn, 0.0)
+  bb = Array.new(bn, 0.0)
+  bh.times do |by|
+    y0 = by * 2
+    y1 = y0 + 1 < ph ? y0 + 1 : y0
+    bw.times do |bx|
+      x0 = bx * 2
+      x1 = x0 + 1 < pw ? x0 + 1 : x0
+      i00 = y0 * pw + x0
+      i10 = y0 * pw + x1
+      i01 = y1 * pw + x0
+      i11 = y1 * pw + x1
+      bi = by * bw + bx
+      br[bi]   = (pr[i00] + pr[i10] + pr[i01] + pr[i11]) * 0.25
+      bg_b[bi] = (pg[i00] + pg[i10] + pg[i01] + pg[i11]) * 0.25
+      bb[bi]   = (pb[i00] + pb[i10] + pb[i01] + pb[i11]) * 0.25
+    end
+  end
+
+  # Horizontal 5-tap blur
+  tr = Array.new(bn, 0.0)
+  tg = Array.new(bn, 0.0)
+  tb = Array.new(bn, 0.0)
+  bh.times do |by|
+    row = by * bw
+    bw.times do |bx|
+      xm2 = bx >= 2 ? bx - 2 : 0
+      xm1 = bx >= 1 ? bx - 1 : 0
+      xp1 = bx + 1 < bw ? bx + 1 : bw - 1
+      xp2 = bx + 2 < bw ? bx + 2 : bw - 1
+      bi = row + bx
+      tr[bi] = (br[row + xm2] + 4.0 * br[row + xm1] + 6.0 * br[bi] + 4.0 * br[row + xp1] + br[row + xp2]) * 0.0625
+      tg[bi] = (bg_b[row + xm2] + 4.0 * bg_b[row + xm1] + 6.0 * bg_b[bi] + 4.0 * bg_b[row + xp1] + bg_b[row + xp2]) * 0.0625
+      tb[bi] = (bb[row + xm2] + 4.0 * bb[row + xm1] + 6.0 * bb[bi] + 4.0 * bb[row + xp1] + bb[row + xp2]) * 0.0625
+    end
+  end
+
+  # Vertical 5-tap blur back into br, bg_b, bb
+  bh.times do |by|
+    ym2 = (by >= 2 ? by - 2 : 0) * bw
+    ym1 = (by >= 1 ? by - 1 : 0) * bw
+    y0  = by * bw
+    yp1 = (by + 1 < bh ? by + 1 : bh - 1) * bw
+    yp2 = (by + 2 < bh ? by + 2 : bh - 1) * bw
+    bw.times do |bx|
+      bi = y0 + bx
+      br[bi]   = (tr[ym2 + bx] + 4.0 * tr[ym1 + bx] + 6.0 * tr[bi] + 4.0 * tr[yp1 + bx] + tr[yp2 + bx]) * 0.0625
+      bg_b[bi] = (tg[ym2 + bx] + 4.0 * tg[ym1 + bx] + 6.0 * tg[bi] + 4.0 * tg[yp1 + bx] + tg[yp2 + bx]) * 0.0625
+      bb[bi]   = (tb[ym2 + bx] + 4.0 * tb[ym1 + bx] + 6.0 * tb[bi] + 4.0 * tb[yp1 + bx] + tb[yp2 + bx]) * 0.0625
+    end
+  end
+
+  # Additive bloom composite
+  bloom_gain = 0.56
+  ph.times do |y|
+    by_row = (y / 2) * bw
+    y_row = y * pw
+    pw.times do |x|
+      bi = by_row + (x / 2)
+      i = y_row + x
+      pr[i] += br[bi] * bloom_gain
+      pg[i] += bg_b[bi] * bloom_gain
+      pb[i] += bb[bi] * bloom_gain
+    end
+  end
+
+  # 6. HUD overlay text
+  phase = phase_label(t)
+  hud_y = art_h - 3
+  if hud_y >= 1
+    formatted_count = lit_count.to_s.reverse.gsub(/(\d{3})(?=\d)/, '\\1,').reverse
+    credit[0, [1, art_w - 4].max].each_char.with_index { |ch, i| text_overlays[[2 + i, hud_y]] = [ch, [126, 126, 134], 0.9] }
+    'letter   '.each_char.with_index { |ch, i| text_overlays[[2 + i, hud_y + 1]] = [ch, [104, 104, 112], 0.9] }
+    phase.each_char.with_index { |ch, i| text_overlays[[11 + i, hud_y + 1]] = [ch, [232, 226, 218], 0.9] }
+    'letters  '.each_char.with_index { |ch, i| text_overlays[[2 + i, hud_y + 2]] = [ch, [104, 104, 112], 0.9] }
+    formatted_count.each_char.with_index { |ch, i| text_overlays[[11 + i, hud_y + 2]] = [ch, [232, 226, 218], 0.9] }
+  end
+
+  # 7. Pack pixel pairs into crisp half-block (▀) rows with ANSI deduplication
+  out = []
+  art_h.times do |cy_cell|
+    y_top = cy_cell * 2
+    y_bot = y_top + 1
+    row_top = y_top * pw
+    row_bot = y_bot * pw
+    parts = []
+    cur_fg = nil
+    cur_bg = nil
+
+    art_w.times do |cx_cell|
+      it = row_top + cx_cell
+      ib = row_bot + cx_cell
+      ov = text_overlays[[cx_cell, cy_cell]]
+
+      if ov
+        ch, ov_fg, darken = ov
+        avg_r = (pr[it] + pr[ib]) * 0.5 * darken
+        avg_g = (pg[it] + pg[ib]) * 0.5 * darken
+        avg_b = (pb[it] + pb[ib]) * 0.5 * darken
+        cf = ov_fg
+        cb = quantize_rgb(avg_r, avg_g, avg_b)
+      else
+        c_top = quantize_rgb(pr[it], pg[it], pb[it])
+        c_bot = quantize_rgb(pr[ib], pg[ib], pb[ib])
+        if c_top == c_bot
+          ch = ' '
+          cf = cur_fg
+          cb = c_top
+        else
+          ch = '▀'
+          cf = c_top
+          cb = c_bot
+        end
+      end
+
+      if cf != cur_fg || cb != cur_bg
+        codes = []
+        if cf != cur_fg && !cf.nil?
+          codes << "38;2;#{cf[0]};#{cf[1]};#{cf[2]}"
+        end
+        if cb != cur_bg && !cb.nil?
+          codes << "48;2;#{cb[0]};#{cb[1]};#{cb[2]}"
+        end
+        parts << "\e[#{codes.join(';')}m" unless codes.empty?
+        cur_fg = cf
+        cur_bg = cb
+      end
+      parts << ch
+    end
+    parts << RESET
+    out << parts.join
+  end
+
+  # 8. Compact simulated `rb letter.rb` footer panel
+  if use_code
+    out << "\e[38;2;48;48;56m#{'─' * art_w}#{RESET}"
+    status_label = paused ? 'paused' : "hd · #{fps} fps"
+    dot_col = paused ? '217;160;91' : '92;230;154'
+    left_hdr = ' rb letter.rb'
+    right_hdr = "● #{status_label} "
+    gap = [1, art_w - left_hdr.length - right_hdr.length].max
+    out << "\e[38;2;165;165;172m#{left_hdr}#{' ' * gap}\e[38;2;#{dot_col}m● \e[38;2;125;125;132m#{status_label} #{RESET}"
+
+    active_idx = 0
+    code_lines.each_with_index { |(_, _, st, _), i| active_idx = i if t >= st }
+    _, full_text, st, en = code_lines[active_idx]
+    prog = clamp((t - st) / [0.05, en - st].max)
+    typed = t >= en ? full_text.length : (full_text.length * prog).to_i
+    max_vis = 3
+    start_idx = [0, [code_lines.length - max_vis, active_idx - (max_vis - 1)].min].max
+
+    (start_idx...(start_idx + max_vis)).each do |i|
+      if i > active_idx || i >= code_lines.length
+        out << (' ' * art_w)
+        next
+      end
+      lnum, ltxt, _, _ = code_lines[i]
+      visible = i < active_idx ? ltxt : ltxt[0, typed]
+      max_txt = [1, art_w - 7].max
+      visible = visible[0, max_txt] if visible.length > max_txt
+      show_cur = i == active_idx && ((t * 2.5).to_i.even?)
+      cur_str = show_cur ? "\e[38;2;255;91;110m█#{RESET}" : ''
+      pad = [0, art_w - 5 - visible.length - (show_cur ? 1 : 0)].max
+      out << format("\e[38;2;88;88;96m %2d  \e[38;2;222;214;206m%s%s%s%s", lnum, visible, cur_str, ' ' * pad, RESET)
+    end
+  end
+
+  HOME + out.join("\r\n")
+end
+
+# ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
 
@@ -842,6 +1440,7 @@ options = {
   line4: DEFAULT_LINES[3],
   credit: DEFAULT_CREDIT,
   ascii: false,
+  hd: true,
   show_code: true
 }
 
@@ -851,12 +1450,17 @@ OptionParser.new do |opts|
   opts.on('--speed X', Float, 'Playback speed multiplier (default: 1.0)') { |v| options[:speed] = v }
   opts.on('--once', 'Play once and hold on the bloomed rose') { options[:once] = true }
   opts.on('--at SEC', Float, 'Freeze on a specific timestamp (0..17)') { |v| options[:at] = v }
+  opts.on('--hd', 'HD half-block mode with bloom glow (default)') { options[:hd] = true }
+  opts.on('--classic', 'Classic character-matrix ASCII mode') { options[:hd] = false }
   opts.on('--line1 TEXT', String, 'Salutation line') { |v| options[:line1] = v }
   opts.on('--line2 TEXT', String, 'Message line 2') { |v| options[:line2] = v }
   opts.on('--line3 TEXT', String, 'Message line 3') { |v| options[:line3] = v }
   opts.on('--line4 TEXT', String, 'Message line 4') { |v| options[:line4] = v }
   opts.on('--credit TEXT', String, 'HUD watermark line') { |v| options[:credit] = v }
-  opts.on('--ascii', 'Use pure ASCII characters only') { options[:ascii] = true }
+  opts.on('--ascii', 'Use pure ASCII characters only (implies --classic)') do
+    options[:ascii] = true
+    options[:hd] = false
+  end
   opts.on('--no-code', 'Hide the simulated bottom code panel') { options[:show_code] = false }
 end.parse!
 
@@ -875,7 +1479,12 @@ begin
     t_hold = clamp(options[:at], 0.0, TOTAL_DURATION)
     loop do
       cols, rows = terminal_size
-      $stdout.write(render_frame(t_hold, cols, rows, lines, options[:credit], code_lines, pre, fps, options[:ascii], options[:show_code], true))
+      buf = if options[:hd]
+              render_frame_hd(t_hold, cols, rows, lines, options[:credit], code_lines, pre, fps, options[:show_code], true)
+            else
+              render_frame(t_hold, cols, rows, lines, options[:credit], code_lines, pre, fps, options[:ascii], options[:show_code], true)
+            end
+      $stdout.write(buf)
       sleep 0.25
     end
   end
@@ -894,7 +1503,12 @@ begin
     end
 
     cols, rows = terminal_size
-    $stdout.write(render_frame(t, cols, rows, lines, options[:credit], code_lines, pre, fps, options[:ascii], options[:show_code], finished_once))
+    buf = if options[:hd]
+            render_frame_hd(t, cols, rows, lines, options[:credit], code_lines, pre, fps, options[:show_code], finished_once)
+          else
+            render_frame(t, cols, rows, lines, options[:credit], code_lines, pre, fps, options[:ascii], options[:show_code], finished_once)
+          end
+    $stdout.write(buf)
 
     if finished_once
       sleep 0.2
