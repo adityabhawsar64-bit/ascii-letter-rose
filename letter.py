@@ -12,7 +12,7 @@ Options:
     python3 letter.py --hd       # HD half-block + bloom mode (default)
     python3 letter.py --classic  # classic character-matrix mode
     python3 letter.py --line1 "My dear nikkaa," --line2 "some words fade,"
-    python3 letter.py --fps 24 --speed 1.0
+    python3 letter.py --fps 60 --speed 1.0
     python3 letter.py --at 6.8   # hold on a specific second (0..17)
     python3 letter.py --ascii    # pure ASCII glyphs (implies --classic)
 """
@@ -1446,7 +1446,7 @@ def render_frame_hd(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="24-bit ANSI ASCII letter & rose terminal animation")
-    p.add_argument("--fps", type=int, default=24, help="Target frames per second (default: 24)")
+    p.add_argument("--fps", type=int, default=60, help="Target frames per second (default: 60)")
     p.add_argument("--speed", type=float, default=1.0, help="Playback speed multiplier (default: 1.0)")
     p.add_argument("--once", action="store_true", help="Play once and wait on the bloomed rose")
     p.add_argument("--at", type=float, default=None, help="Hold at a specific timestamp in seconds (0..17)")
