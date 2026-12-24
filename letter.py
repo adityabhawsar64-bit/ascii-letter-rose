@@ -744,8 +744,8 @@ def render_frame(
                         adx = abs(px - head_cx)
                         span_l = max_r * 0.58 * sepal_p
                         span_r = max_r * 0.50 * sepal_p
-                        in_l = px <= head_cx - 0.5 and adx <= span_l and abs(dy_sep + (adx / max(1.0, span_l)) ** 2 * 1.4) < 1.65 * (1.0 - adx / max(1.0, span_l * 1.25))
-                        in_r = px >= head_cx + 0.5 and adx <= span_r and abs(dy_sep + (adx / max(1.0, span_r)) ** 2 * 1.4) < 1.65 * (1.0 - adx / max(1.0, span_r * 1.25))
+                        in_l = px <= head_cx and adx <= span_l and abs(dy_sep + (adx / max(1.0, span_l)) ** 2 * 1.4) < 1.65 * (1.0 - adx / max(1.0, span_l * 1.25))
+                        in_r = px >= head_cx and adx <= span_r and abs(dy_sep + (adx / max(1.0, span_r)) ** 2 * 1.4) < 1.65 * (1.0 - adx / max(1.0, span_r * 1.25))
                         if in_l or in_r:
                             lum = clamp(0.46 + 0.34 * (1.0 - adx / max(1.0, max_r * 0.6)) + 0.14 * (seed - 0.5), 0.2, 0.95)
                             col = leaf_color(lum)
