@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>letter.py — ASCII Letter &amp; Rose</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;1,400;1,500&family=JetBrains+Mono:wght@300;400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="viewport">
+    <div class="stage-wrapper">
+      <section class="stage-frame" aria-label="ASCII letter and rose animation">
+        <div class="art-area">
+          <canvas id="art-canvas"></canvas>
+
+          <div class="hud-overlay">
+            <div class="hud-credit" id="hud-credit">letter.py · 2026</div>
+            <div class="hud-line">
+              <span class="hud-label">letter</span>
+              <span class="hud-value" id="hud-phase">sealed</span>
+            </div>
+            <div class="hud-line">
+              <span class="hud-label">letters</span>
+              <span class="hud-value" id="hud-count">0</span>
+            </div>
+          </div>
+        </div>
+
+        <aside class="code-panel" aria-label="Simulated Python source code">
+          <header class="code-header">
+            <div class="code-file">
+              <span class="py-badge">py</span>
+              <span class="file-name">letter.py</span>
+            </div>
+            <div class="code-status">
+              <span class="status-dot" id="status-dot"></span>
+              <span id="status-text">running · 30 fps</span>
+            </div>
+          </header>
+          <div class="code-body" id="code-body"></div>
+        </aside>
+      </section>
+
+      <nav class="controls" id="controls" aria-label="Playback controls">
+        <button class="ctrl-btn" id="btn-play" type="button" title="Play / Pause (Space)">
+          <svg id="icon-pause" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <rect x="6" y="5" width="4" height="14" rx="1"></rect>
+            <rect x="14" y="5" width="4" height="14" rx="1"></rect>
+          </svg>
+          <svg id="icon-play" viewBox="0 0 24 24" fill="currentColor" class="hidden" aria-hidden="true">
+            <path d="M7 5.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8A1 1 0 0 0 7 5.2Z"></path>
+          </svg>
+        </button>
+
+        <button class="ctrl-btn" id="btn-replay" type="button" title="Replay (R)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+            <path d="M3 3v5h5"></path>
+          </svg>
+        </button>
+
+        <div class="timeline-wrap">
+          <div class="timeline-track" id="timeline-track" role="slider" aria-label="Animation timeline" aria-valuemin="0" aria-valuemax="17" aria-valuenow="0" tabindex="0">
+            <div class="timeline-fill" id="timeline-fill"></div>
+            <div class="timeline-marker" style="left: 16.5%;" title="Opening"></div>
+            <div class="timeline-marker" style="left: 55%;" title="Blooming"></div>
+            <div class="timeline-marker" style="left: 79%;" title="Bloomed"></div>
+          </div>
+        </div>
+
+        <button class="ctrl-btn active" id="btn-loop" type="button" title="Toggle loop">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M17 2l4 4-4 4"></path>
+            <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+            <path d="M7 22l-4-4 4-4"></path>
+            <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+          </svg>
+        </button>
+
+        <button class="ctrl-btn" id="btn-edit" type="button" title="Customize message">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 20h9"></path>
+            <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"></path>
+          </svg>
+        </button>
+
+        <button class="ctrl-btn" id="btn-cinema" type="button" title="Hide / show controls (H)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 3h6v6"></path>
+            <path d="M9 21H3v-6"></path>
+            <path d="M21 3l-7 7"></path>
+            <path d="M3 21l7-7"></path>
+          </svg>
+        </button>
+      </nav>
+    </div>
+  </main>
+
+  <div class="modal-backdrop hidden" id="edit-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="modal-title">Customize Letter</h2>
+        <button class="ctrl-btn" id="btn-close-modal" type="button" aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M18 6 6 18M6 6l12 12"></path>
+          </svg>
+        </button>
+      </div>
+      <form id="edit-form" class="modal-form">
+        <label>
+          <span>Salutation</span>
+          <input type="text" id="input-line1" maxlength="24" />
+        </label>
+        <label>
+          <span>Line 2</span>
+          <input type="text" id="input-line2" maxlength="32" />
+        </label>
+        <label>
+          <span>Line 3</span>
+          <input type="text" id="input-line3" maxlength="32" />
+        </label>
+        <label>
+          <span>Line 4</span>
+          <input type="text" id="input-line4" maxlength="32" />
+        </label>
+        <label>
+          <span>HUD watermark</span>
+          <input type="text" id="input-credit" maxlength="28" />
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="text-btn" id="btn-copy-link">Copy share link</button>
+          <div class="spacer"></div>
+          <button type="button" class="text-btn" id="btn-reset-msg">Reset</button>
+          <button type="submit" class="primary-btn">Apply &amp; Replay</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
