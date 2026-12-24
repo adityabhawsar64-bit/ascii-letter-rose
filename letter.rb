@@ -12,7 +12,7 @@
 #   ruby letter.rb --hd        # HD half-block + bloom mode (default)
 #   ruby letter.rb --classic   # classic character-matrix mode
 #   ruby letter.rb --at 6.8
-#   ruby letter.rb --fps 24 --speed 1.0
+#   ruby letter.rb --fps 60 --speed 1.0
 #   ruby letter.rb --line1 "My dear nikkaa," --line2 "some words fade,"
 #   ruby letter.rb --ascii     # pure ASCII characters (implies --classic)
 #   ruby letter.rb --no-code
@@ -1430,7 +1430,7 @@ end
 # ---------------------------------------------------------------------------
 
 options = {
-  fps: 24,
+  fps: 60,
   speed: 1.0,
   once: false,
   at: nil,
@@ -1446,7 +1446,7 @@ options = {
 
 OptionParser.new do |opts|
   opts.banner = 'Usage: ruby letter.rb [options]'
-  opts.on('--fps N', Integer, 'Target frames per second (default: 24)') { |v| options[:fps] = v }
+  opts.on('--fps N', Integer, 'Target frames per second (default: 60)') { |v| options[:fps] = v }
   opts.on('--speed X', Float, 'Playback speed multiplier (default: 1.0)') { |v| options[:speed] = v }
   opts.on('--once', 'Play once and hold on the bloomed rose') { options[:once] = true }
   opts.on('--at SEC', Float, 'Freeze on a specific timestamp (0..17)') { |v| options[:at] = v }
